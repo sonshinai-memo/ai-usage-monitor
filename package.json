@@ -1,0 +1,19 @@
+{
+  "name": "ai-usage-monitor",
+  "version": "0.8.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "bin": {
+    "ai-usage-monitor": "bin/monitor.mjs"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.mjs",
+    "verify": "node --check bin/monitor.mjs && node --test tests/*.test.mjs",
+    "setup": "node bin/monitor.mjs setup",
+    "sync": "node bin/monitor.mjs sync",
+    "doctor": "node bin/monitor.mjs doctor"
+  }
+}

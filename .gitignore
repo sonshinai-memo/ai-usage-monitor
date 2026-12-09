@@ -1,0 +1,15 @@
+node_modules/
+*.log
+.env
+.env.*
+**/auth.json
+**/credentials.json
+**/.credentials.json
+secrets/
+.local-auth/
+.local-state/
+.claude/settings.local.json
+.state/*.tmp
+*.tmp
+coverage/
+data/
