@@ -1,4 +1,4 @@
-// AI USAGE MONITOR widget v0.8.3 — approved v0.7.1 drawing + reset times next to each service name (medium/large); usage alerts and pace (edit this file directly)
+// AI USAGE MONITOR widget v0.9.0 — approved v0.7.1 drawing + reset times next to each service name (medium/large); usage alerts and pace (edit this file directly)
 // Shared by collectors and the generated single-file Scriptable widget.
 const MAX_AGE_MS = 2 * 60 * 60 * 1000;
 const CLOCK_SKEW_MS = 5 * 60 * 1000;
@@ -131,7 +131,7 @@ const DATA_PATH = FM.joinPath(ROOT,'usage.json');
 const SETTINGS_PATH = FM.joinPath(ROOT,'connection-v05.json');
 const MANUAL_PATH = FM.joinPath(ROOT,'manual-v071.json');
 const TOKEN_KEY = 'AI_Usage_Readonly_GitHub_Token';
-const DEFAULTS = {codex:emptyRecord(),claude:emptyRecord()};
+const DEFAULTS = {codex:emptyRecord(),claude:emptyRecord(),muse:emptyRecord()};
 function loadJson(file,fallback){for(const candidate of [file,file+'.bak']){try{if(FM.fileExists(candidate))return JSON.parse(FM.readString(candidate));}catch{}}return fallback;}
 function saveJson(file,value){
   const temp=file+'.tmp',backup=file+'.bak';
@@ -148,10 +148,10 @@ function saveJson(file,value){
 }
 function isoNow(){return new Date().toISOString();}
 const oldSettings = loadJson(SETTINGS_PATH,{});
-let settings = {url:typeof oldSettings.url==='string'?oldSettings.url:'',githubRepo:typeof oldSettings.githubRepo==='string'?oldSettings.githubRepo:'',lastAttempt:isoDate(oldSettings.lastAttempt),lastSuccess:isoDate(oldSettings.lastSuccess),lastError:oldSettings.lastError?'PREVIOUS_SYNC_FAILED':''};
+let settings = {url:typeof oldSettings.url==='string'?oldSettings.url:'',githubRepo:typeof oldSettings.githubRepo==='string'?oldSettings.githubRepo:'',lastAttempt:isoDate(oldSettings.lastAttempt),lastSuccess:isoDate(oldSettings.lastSuccess),lastError:oldSettings.lastError?'PREVIOUS_SYNC_FAILED':'',showMuse:oldSettings.showMuse===true};
 let stored = {schemaVersion:1};
 const diskData = loadJson(DATA_PATH,{});
-for(const key of ['codex','claude']){try{stored[key]=sanitizeRecord(diskData[key]);}catch{stored[key]=emptyRecord();}}
+for(const key of ['codex','claude','muse']){try{stored[key]=sanitizeRecord(diskData[key]);}catch{stored[key]=emptyRecord();}}
 let manualRecords = loadJson(MANUAL_PATH,{});
 function mergeService(key, update, source){
   if(!['codex','claude'].includes(key))throw Error('INVALID_SERVICE');
@@ -219,9 +219,22 @@ async function fetchFromGitHub(){
     if(code!==200)return failSync('HTTP_ERROR');
     if(body.encoding!=='base64'||typeof body.content!=='string'||body.content.length>100000)throw Error('INVALID_PAYLOAD');
     const count=importPayload(JSON.parse(Data.fromBase64String(body.content.replace(/\s/g,'')).toRawString()),'github');
+    if(settings.showMuse){try{await fetchMuseFromGitHub();}catch{}}
     settings.lastSuccess=isoNow();settings.lastError='';saveJson(SETTINGS_PATH,settings);
     return {ok:true,message:count+'サービスの観測データを同期しました'};
   }catch{return failSync([401,403].includes(req?.response?.statusCode)?'AUTH_REQUIRED':'SYNC_ERROR');}
+}
+// Muse (optional): your own Muse self-reports weekly % + reset to data/muse-usage.json hourly.
+// Missing/stale (>2h) shows '--' via windowState and never blocks Codex/Claude Code.
+async function fetchMuseFromGitHub(){
+  const req=new Request('https://api.github.com/repos/'+settings.githubRepo+'/contents/data/muse-usage.json?ref=main');
+  req.method='GET';req.timeoutInterval=9;req.onRedirect=()=>null;
+  req.headers={Accept:'application/vnd.github+json',Authorization:'Bearer '+Keychain.get(TOKEN_KEY),'X-GitHub-Api-Version':'2022-11-28','User-Agent':'AIUsageMonitor-Scriptable','Cache-Control':'no-cache'};
+  const body=await req.loadJSON();
+  if(req.response?.statusCode!==200||body.encoding!=='base64'||typeof body.content!=='string'||body.content.length>100000)return;
+  const d=JSON.parse(Data.fromBase64String(body.content.replace(/\s/g,'')).toRawString());
+  const rec=sanitizeRecord({weekly:percent(d.weeklyPercent),resetWeek:isoDate(d.weeklyResetAt),updatedAt:isoDate(d.updatedAt),attemptedAt:isoDate(d.updatedAt),source:'github'});
+  stored.muse=mergeRecord(stored.muse,rec);saveJson(DATA_PATH,stored);
 }
 async function fetchActiveSource(){
   if(settings.githubRepo)return fetchFromGitHub();
@@ -230,7 +243,7 @@ async function fetchActiveSource(){
 }
 
 // ---- v0.8.3: self-update from the user's own private repository (main) ----
-const WIDGET_VERSION = '0.8.3';
+const WIDGET_VERSION = '0.9.0';
 const UPDATE_STATE_PATH = FM.joinPath(ROOT,'update-state.json');
 const UPDATE_CHECK_HOURS = 6;
 function versionNumber(v){return String(v).split('.').slice(0,3).map(n=>parseInt(n,10)||0).reduce((a,n)=>a*1000+n,0);}
@@ -401,6 +414,13 @@ if (isWidget) {
   if(!small)label(header,status(),large?10:8,MUTED);
   widget.addSpacer(small?9:(large?22:5)); service(widget,'codex','Codex');
   widget.addSpacer(small?9:(large?21:11)); service(widget,'claude','Claude Code');
+  if(settings.showMuse&&!small){widget.addSpacer(large?21:11);const rec=Object.assign({},DEFAULTS.muse,stored.muse||{});
+    const sec=widget.addStack();sec.layoutVertically();sec.spacing=large?9:5;
+    const hd=sec.addStack();hd.layoutHorizontally();hd.centerAlignContent();label(hd,'Muse',large?16:12,WHITE,'semibold');
+    const rw=windowState(rec,'weekly').value!==null?isoDate(rec.resetWeek):null;
+    if(rw){const d=new Date(Date.parse(rw));const txt='リセット 週 '+(d.getMonth()+1)+'/'+d.getDate()+' '+d.getHours()+':'+String(d.getMinutes()).padStart(2,'0');
+      if(large)label(sec,txt,10,MUTED);else{hd.addSpacer();label(hd,txt,8.5,MUTED);}}
+    measure(sec,'週間',displayValue(rec,'weekly')); }
   widget.addSpacer();
   if(!small){const footer=widget.addStack();footer.layoutHorizontally();footer.centerAlignContent();label(footer,'使用率  緑 → 黄 → 赤',large?10:8,MUTED);footer.addSpacer();label(footer,'更新 '+latestDate(),large?10:8,MUTED);}
   widget.url='scriptable:///run?scriptName='+encodeURIComponent(Script.name());
@@ -480,6 +500,7 @@ if (isWidget) {
   menu.addAction('使い方');
   menu.addAction('通知のテスト');
   menu.addAction('更新を確認');
+  menu.addAction('Muse表示: '+(settings.showMuse?'オン':'オフ')+'（タップで切替）');
   menu.addCancelAction('終了');
   const pick=await menu.presentSheet();
   if(pick===0){const r=await fetchActiveSource();await usageAlerts();await say(r.ok?'同期完了':'同期できません',r.message);}
@@ -494,6 +515,7 @@ if (isWidget) {
     const msg={updated:'v'+r.version+' に更新しました。次に開いたときから新しい版で動きます。',latest:'最新版（v'+WIDGET_VERSION+'）です。',no_source:'GitHub連携が未設定です。',invalid:'GitHub上のファイルがウィジェットではないため更新しませんでした。',error:'更新を確認できませんでした（通信または構文エラー）。今の版のまま動きます。'}[r.status]||('更新を確認できませんでした（'+r.status+'）。');
     await say('更新の確認',msg);
   }
+  else if(pick===9){settings.showMuse=!settings.showMuse;saveJson(SETTINGS_PATH,settings);await say('Muse表示',settings.showMuse?'オンにしました。data/muse-usage.json を読み取ります（無い/2時間以上古い場合は -- 表示）。':'オフにしました。');}
   else if(pick===7){
     // iOS lists Scriptable under Settings > Notifications only after it has asked once; a widget cannot ask.
     try{const n=new Notification();n.title='AI USAGE MONITOR';n.body='通知のテストです。上限が近づくとこのように通知します。';n.threadIdentifier='ai-usage-monitor';await n.schedule();
