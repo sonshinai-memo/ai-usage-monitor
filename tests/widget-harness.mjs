@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import {fileURLToPath} from 'node:url';
 const AsyncFunction=Object.getPrototypeOf(async function(){}).constructor;
-export async function executeWidget({updateCode=null,updateStatus=200,scriptPath='/docs/AI-Usage-v07.js',extraFiles={},notifyError=false,stored={},settings={},remote=null,httpCode=200,networkError=false,parseError=false,moveError=false,family='medium',width=393,app=false,choice=-1,clipboard='',fields=[],storageError=false,source}={}){
+export async function executeWidget({choices=null,updateCode=null,updateStatus=200,scriptPath='/docs/AI-Usage-v07.js',extraFiles={},notifyError=false,stored={},settings={},remote=null,httpCode=200,networkError=false,parseError=false,moveError=false,family='medium',width=393,app=false,choice=-1,clipboard='',fields=[],storageError=false,source}={}){
  let sheetCount=0,moveFailed=false;
  const files=new Map(), keys=new Map([['AI_Usage_Readonly_GitHub_Token','TEST_ONLY_PHONE_TOKEN']]), roots=[],requests=[],allText=[],alerts=[],notifications=[];
  files.set('/docs/AIWidgetMonitor/usage.json',JSON.stringify(stored));
@@ -33,7 +33,7 @@ export async function executeWidget({updateCode=null,updateStatus=200,scriptPath
   Keychain:{contains:k=>keys.has(k),get:k=>keys.get(k),set:(k,v)=>keys.set(k,v),remove:k=>keys.delete(k)},
   Data:{fromBase64String:s=>({toRawString:()=>Buffer.from(s,'base64').toString('utf8')})},Pasteboard:{pasteString:()=>clipboard},
   Request:class{constructor(url){this.url=url;requests.push(this);}async loadJSON(){if(networkError)throw Error('TEST_ONLY_NETWORK_SECRET');if(this.url.includes('/contents/widget/AI-Usage-v07.js')){this.response={statusCode:updateStatus};return updateCode===null?{message:'Not Found'}:{encoding:'base64',content:Buffer.from(updateCode).toString('base64')};}this.response={statusCode:httpCode};if(parseError)throw Error('MOCK_INVALID_JSON');return this.url.startsWith('https://api.github.com/')?{encoding:'base64',content:Buffer.from(JSON.stringify(remote)).toString('base64')}:remote;}},
-  Alert:class{constructor(){if(!app)throw Error('ALERT_IN_WIDGET');this.fields=[];alerts.push(this);}addAction(){}addCancelAction(){}addTextField(_,v){this.fields.push(fields[this.fields.length]??v??'');}addSecureTextField(_,v){this.fields.push(fields[this.fields.length]??v??'');}textFieldValue(i){return this.fields[i];}async presentSheet(){return sheetCount++===0?choice:0;}async presentAlert(){return 0;}},
+  Alert:class{constructor(){if(!app)throw Error('ALERT_IN_WIDGET');this.fields=[];alerts.push(this);}addAction(){}addCancelAction(){}addTextField(_,v){this.fields.push(fields[this.fields.length]??v??'');}addSecureTextField(_,v){this.fields.push(fields[this.fields.length]??v??'');}textFieldValue(i){return this.fields[i];}async presentSheet(){if(choices)return choices[sheetCount++]??-1;return sheetCount++===0?choice:0;}async presentAlert(){return 0;}},
   Notification:class{async schedule(){if(notifyError)throw Error('denied');notifications.push({title:this.title,body:this.body,openURL:this.openURL});}},
   config:{runsInWidget:!app,widgetFamily:family},console:{warn(){},log(){}}
  };

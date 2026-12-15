@@ -6,14 +6,14 @@ import os from 'node:os';
 import path from 'node:path';
 import {createHash} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
-import {observation, mergeUsage, isValidRecord, emptyRecord} from '../src/record.mjs';
+import {observation, mergeUsage, isValidRecord, emptyRecord, carryFable} from '../src/record.mjs';
 import {captureClaude, statusText} from '../src/claude.mjs';
 import {codexWindows, readCodex, launchSpec, APP_SERVER_ARGS} from '../src/codex.mjs';
 import {pushRecord} from '../src/github.mjs';
 import {paths, writeJSON, readJSON, githubToken, codexExe, saveCodexPath, codexAppBinary, probeMinutes, saveProbeMinutes} from '../src/local.mjs';
 import {install, uninstall, monitorCommand} from '../src/setup.mjs';
 import {statusline, push, sync, doctor} from '../bin/monitor.mjs';
-import {probeClaude, windowsFromRateLimit, toPercent, PROBE_ARGS} from '../src/claude-probe.mjs';
+import {probeClaude, windowsFromRateLimit, fableFromScopes, toPercent, PROBE_ARGS, FABLE_CALIBRATION_ARGS} from '../src/claude-probe.mjs';
 import {executeWidget} from './widget-harness.mjs';
 
 const APPROVED_WIDGET_SHA256 = 'fba9884cfe1dcf37e27cc905f3ed3cbdf16dd93504ccc6e51876d6b14084cd82';
@@ -73,7 +73,7 @@ test('v0.8.2 draws exactly like the approved v0.7.1 apart from the reset-time te
   ];
   for (const stored of states) for (const family of ['small', 'medium', 'large']) {
     const approved = await executeWidget({family, stored, source: APPROVED_SOURCE});
-    const current = await executeWidget({family, stored});
+    const current = await executeWidget({family, stored, settings: {showFable: false}}); // v0.9.1: Fable row off (on by default)
     assert.equal(drawing(current), drawing(approved), family + ' ' + JSON.stringify(stored).slice(0, 60));
   }
 });
@@ -285,7 +285,8 @@ test('E2E (simulated): status line + Codex sync -> GitHub -> real widget code sh
     assert.deepEqual(await sync(deps), {claude: 'published', codex: 'published'});
     const w = await executeWidget({settings: {githubRepo: REPO}, remote: gh.remote});
     assert.equal(w.settings.lastError, '');
-    for (const v of ['54%', '8%', '12%', '19%', '自動同期']) assert(w.allText.includes(v), v + ' shown');
+    for (const v of ['54%', '8%', '12%', '19%']) assert(w.allText.includes(v), v + ' shown');
+    assert(w.allText.some(t => t.startsWith('自動同期')), '自動同期 shown'); // v0.9.1: medium with the Fable row puts the update time next to it
     assert.equal(w.stored.claude.updatedAt, new Date(NOW).toISOString(), 'widget keeps the observation time');
   } finally { t.done(); }
 });
@@ -536,7 +537,7 @@ test('self-update: a newer, valid widget on main replaces this script; the old c
   assert.equal(r.roots.length, 1, 'the widget is drawn first');
   const u = updateFiles(r);
   assert.equal(u.script, newer); assert.equal(u.state.updatedTo, '9.0.0');
-  assert.equal(r.files.get('/docs/AIWidgetMonitor/backup-AI-Usage-v0.8.3.js'), '// current script');
+  assert.equal(r.files.get('/docs/AIWidgetMonitor/backup-AI-Usage-v0.9.1.js'), '// current script');
   const q = r.requests.find(x => x.url.includes('/contents/widget/AI-Usage-v07.js'));
   assert(q.url.endsWith('?ref=main') && q.method === 'GET' && q.onRedirect() === null && q.headers.Authorization === 'Bearer TEST_ONLY_PHONE_TOKEN');
 });
@@ -567,4 +568,143 @@ test('menu "更新を確認" checks now and reports the result', async () => {
   const r = await executeWidget({app: true, choice: 8, settings: GH, updateCode: newer, extraFiles: keep});
   assert.equal(updateFiles(r).script, newer, 'force ignores the 6-hour wait');
   assert(r.alerts.some(a => a.title === '更新の確認'));
+});
+
+// ---- v0.9.1 Fable weekly limit (usageScopes in the probe's rate_limit_event; Claude Code 2.1.347 or later) ----
+test('Fable: usageScopes -> the single limit in "others", or the saved scope id; never a guess', () => {
+  assert.equal(fableFromScopes(undefined), undefined, 'no usageScopes: nothing known');
+  assert.deepEqual(fableFromScopes({others: {id1: {utilization: 0.15, resets_at: 9, at_limit: false}}}), {percent: 15, resetsAt: 9});
+  assert.equal(fableFromScopes({others: {}}), null, 'plan without such a limit');
+  assert.equal(fableFromScopes({others: {a: {utilization: 0.1, resets_at: 9}, b: {utilization: 0.2, resets_at: 9}}}), null, 'two limits: which is Fable is unknown');
+  assert.deepEqual(fableFromScopes({others: {a: {utilization: 0.1, resets_at: 9}, b: {utilization: 0.2, resets_at: 9}}}, 'b'), {percent: 20, resetsAt: 9}, 'saved id');
+  assert.equal(fableFromScopes({claimed: {usage_scope: 'x', utilization: 0.5, resets_at: 9}, others: {}}), null, 'the probe request itself counted toward it: not Fable');
+  assert.equal('fable' in windowsFromRateLimit({unifiedWindows: {five_hour: {utilization: 0.11, resetsAt: 1}}}), false);
+});
+test('Fable: record fields are optional and backward compatible; a Fable-only change is published', () => {
+  const base = {fiveHour: {percent: 10, resetsAt: sec(NOW + 3600e3)}, weekly: {percent: 20, resetsAt: sec(NOW + 86400e3)}};
+  const r = observation('claude', {...base, fable: {percent: 15, resetsAt: sec(NOW + 86400e3)}}, NOW);
+  assert.deepEqual([r.fableWeekly, r.fableUpdatedAt], [15, new Date(NOW).toISOString()]);
+  assert(isValidRecord(r)); assert(!isValidRecord({...r, fableWeekly: 120}));
+  assert.equal('fableWeekly' in observation('claude', base, NOW), false, 'no usageScopes: no Fable fields at all');
+  const none = observation('claude', {...base, fable: null}, NOW);
+  assert.deepEqual([none.fableWeekly, none.resetFable, none.fableUpdatedAt, none.fiveHour, none.weekly], [null, null, null, 10, 20], 'no Fable value: 5h / weekly unaffected');
+  const carried = carryFable(observation('claude', base, NOW + 600e3), r);
+  assert.deepEqual([carried.fableWeekly, carried.fableUpdatedAt], [15, r.fableUpdatedAt], 'carried with its own observation time');
+  const moved = observation('claude', {...base, fable: {percent: 16, resetsAt: sec(NOW + 86400e3)}}, NOW + 60e3);
+  assert.equal(mergeUsage({schemaVersion: 1, claude: r}, 'claude', moved, NOW + 60e3).changed, true);
+});
+test('Fable collector (simulated): the one-time Fable check finds the scope; later probes read it; status line keeps it', async () => {
+  const t = tmp();
+  try {
+    const gh = mockGitHub();
+    let clock = NOW; const sent = [];
+    const deps = {p: t.p, now: () => clock, fetch: gh.fetch, token: async () => 'T', env: {AI_USAGE_GITHUB_REPO: REPO}, spawnPush: () => {},
+      readCodex: async () => { throw Error('CODEX_TEST'); },
+      probeClaude: async o => { const m = o.args === FABLE_CALIBRATION_ARGS ? 'fablecal' : 'twoscopes'; sent.push(m); return probeClaude({...o, exe: process.execPath, args: [fakeClaude, m]}); }};
+    await sync(deps);
+    assert.deepEqual(sent, [], 'probe is off by default: no request, no Fable value');
+    saveProbeMinutes('30', t.p); // enabled by the user
+    await sync(deps);
+    assert.deepEqual(sent, ['twoscopes', 'fablecal'], 'two limits: Fable is asked once which one is its own');
+    assert.deepEqual([gh.remote.claude.fableWeekly, gh.remote.claude.fableReason, gh.remote.claude.fiveHour], [15, 'ok', 24]);
+    clock += 20 * 60e3;
+    await statusline(JSON.stringify(slInput(30, 50, 77)), deps);
+    assert.deepEqual([readJSON(t.p.claude).record.fiveHour, readJSON(t.p.claude).record.fableWeekly, readJSON(t.p.claude).record.fableUpdatedAt], [30, 15, new Date(NOW).toISOString()]);
+    clock += 20 * 60e3; await sync(deps);
+    assert.deepEqual(sent.slice(2), ['twoscopes'], 'saved id: no second Fable request');
+    assert(/Fable weekly 15% observed 0 min ago \(ok\)/.test((await doctor({...deps, fetch: null})).local.claude));
+  } finally { t.done(); }
+});
+test('Fable collector (simulated): no Fable limit, failed check and old Claude Code are recorded; retries are limited', async () => {
+  for (const [haiku, fable, reason, retry] of [['fable', 'nofable', 'no_limit', 7], ['fable', 'fail', 'calibration_failed', 1], ['ok', null, 'no_scopes', 0], ['nofable', null, 'no_limit', 0]]) {
+    const t = tmp();
+    try {
+      let clock = NOW; const sent = [];
+      const deps = {p: t.p, now: () => clock, token: async () => null, env: {}, readCodex: async () => { throw Error('X'); },
+        probeClaude: async o => { const m = o.args === FABLE_CALIBRATION_ARGS ? fable : haiku; sent.push(m); if (m === 'fail') throw Error('CLAUDE_TIMEOUT'); return probeClaude({...o, exe: process.execPath, args: [fakeClaude, m]}); }};
+      saveProbeMinutes('30', t.p);
+      await sync(deps);
+      const r = readJSON(t.p.claude).record;
+      assert.deepEqual([r.fableWeekly ?? null, r.fableReason, r.fiveHour, r.weekly], [null, reason, 24, 46], haiku + '/' + fable + ': 5h and weekly unaffected');
+      const first = sent.length;
+      assert.equal(first, fable ? 2 : 1, 'no Fable request without scopes');
+      clock += 30 * 60e3; await sync(deps);
+      assert.equal(sent.length, first + 1, 'no second Fable request right away');
+      if (retry) { // the fake CLI's reset times follow the real clock, so the saved check time is moved back instead
+        const setAt = ms => { const c = readJSON(t.p.config); c.fableCalibration.at = ms; writeJSON(t.p.config, c); };
+        clock += 30 * 60e3; setAt(clock - retry * 86400e3 + 60e3); await sync(deps);
+        assert.equal(sent.length, first + 2, 'not yet: one minute short of ' + retry + ' day(s)');
+        clock += 30 * 60e3; setAt(clock - retry * 86400e3 - 60e3); await sync(deps);
+        assert.equal(sent.length, first + 4, 'retried after ' + retry + ' day(s)');
+      }
+    } finally { t.done(); }
+  }
+});
+const textsOf = n => { const out = []; const walk = x => { if (x?.type === 'text') out.push(x.text); (x?.children || []).forEach(walk); }; walk(n); return out; };
+const sectionOf = (r, name) => r.roots[0].children.find(c => c?.type === 'stack' && c.direction === 'vertical' && textsOf(c)[0] === name);
+const fableRec = ({pct = 15, ageMin = 2, resetMs = Date.now() + 3 * 86400e3} = {}) => ({...widgetRec('claude-statusline', 30, 54), fableWeekly: pct, resetFable: iso(resetMs), fableUpdatedAt: iso(Date.now() - ageMin * 60e3)});
+const withFable = opts => ({codex: widgetRec('codex-app-server', 40, 12), claude: fableRec(opts)});
+test('Fable widget: Claude Code shows 5時間 / 週間 / Fable (medium, large); small unchanged; "--" without a value', async () => {
+  for (const family of ['medium', 'large']) {
+    const r = await executeWidget({family, settings: GH, remote: {schemaVersion: 1, ...withFable()}, stored: withFable()});
+    assert.deepEqual(textsOf(sectionOf(r, 'Claude Code')).slice(-6), ['5時間', '30%', '週間', '54%', 'Fable', '15%'], family);
+    assert(!textsOf(sectionOf(r, 'Codex')).includes('Fable'));
+    const plain = {codex: widgetRec('codex-app-server', 40, 12), claude: widgetRec('claude-statusline', 30, 54)};
+    const none = await executeWidget({family, settings: GH, remote: {schemaVersion: 1, ...plain}, stored: plain});
+    assert.deepEqual(textsOf(sectionOf(none, 'Claude Code')).slice(-6), ['5時間', '30%', '週間', '54%', 'Fable', '--'], family + ': no Fable data -> "--", the rest shown');
+    assert.equal(none.settings.lastError, '');
+  }
+  const small = await executeWidget({family: 'small', settings: GH, remote: {schemaVersion: 1, ...withFable()}, stored: withFable()});
+  assert(!small.allText.includes('Fable'), 'small has no room');
+});
+test('Fable widget: over 2 hours or past its reset shows "--"; reset time added only when it differs from the weekly one', async () => {
+  const fable = async opts => textsOf(sectionOf(await executeWidget({settings: GH, remote: {schemaVersion: 1, ...withFable(opts)}, stored: withFable(opts)}), 'Claude Code'));
+  assert.equal((await fable({ageMin: 119})).at(-1), '15%');
+  assert.equal((await fable({ageMin: 121})).at(-1), '--');
+  assert.equal((await fable({resetMs: Date.now() - 1000})).at(-1), '--');
+  assert(!(await fable()).some(t => t.includes('Fable ')), 'same reset as weekly: not repeated');
+  const d = new Date(Date.now() + 5 * 86400e3); d.setSeconds(0, 0);
+  const differs = (await fable({resetMs: d.getTime()})).find(t => t.startsWith('リセット '));
+  assert(differs.endsWith(' · Fable ' + (d.getMonth() + 1) + '/' + d.getDate() + ' ' + d.getHours() + ':' + String(d.getMinutes()).padStart(2, '0')), differs);
+});
+test('Fable widget: no effect on status text, notifications or pace; old widgets accept the payload', async () => {
+  const stored = withFable({pct: 99, ageMin: 300});
+  const r = await executeWidget({family: 'large', settings: GH, remote: {schemaVersion: 1, ...stored}, stored});
+  assert.equal(r.roots[0].children[0].children.filter(c => c.type === 'text').map(c => c.text)[1], '自動同期', 'a stale Fable value does not change the status');
+  assert.equal(r.notifications.length, 0, 'Fable at 99% does not notify');
+  const old = await executeWidget({source: APPROVED_SOURCE, settings: GH, remote: {schemaVersion: 1, ...withFable()}, stored: {}});
+  assert.equal(old.settings.lastError, '', 'approved v0.7.1 widget accepts records with Fable fields');
+  assert(old.allText.includes('54%'));
+});
+test('Fable widget: menu 表示するAIを選ぶ toggles the Fable row (and Muse); off draws exactly like before', async () => {
+  const r = await executeWidget({app: true, choices: [10, 1, 2]}); // open, Fable off, save
+  const saved = JSON.parse(r.files.get('/docs/AIWidgetMonitor/connection-v05.json'));
+  assert.deepEqual([saved.showFable, saved.showMuse], [false, false]);
+  assert(r.alerts.some(a => String(a.message).includes('Claude Code の Fable 枠: 非表示')));
+  const cancel = await executeWidget({app: true, choices: [10, 0, 1, -1], settings: {showMuse: true}});
+  assert.equal(JSON.parse(cancel.files.get('/docs/AIWidgetMonitor/connection-v05.json')).showMuse, true, 'cancel keeps the old setting');
+  for (const family of ['medium', 'large']) {
+    const stored = withFable();
+    const off = await executeWidget({family, settings: {...GH, showFable: false}, remote: {schemaVersion: 1, ...stored}, stored});
+    const plain = {codex: stored.codex, claude: widgetRec('claude-statusline', 30, 54)};
+    const before = await executeWidget({family, settings: {...GH, showFable: false}, remote: {schemaVersion: 1, ...plain}, stored: plain});
+    assert(!off.allText.includes('Fable'));
+    assert.equal(drawing(off).replace(/"text":"更新 [^"]*"/g, ''), drawing(before).replace(/"text":"更新 [^"]*"/g, ''), family + ': off = v0.9.0 drawing');
+  }
+  const status = await executeWidget({app: true, choice: 5, stored: withFable()});
+  assert(status.alerts.some(a => String(a.message).includes('Claude Code Fable枠: 表示 / 週間 15%')));
+});
+test('Fable widget layout: the Fable row tightens spacing (medium five / six rows, large with Muse); large without Muse keeps the approved spacing', async () => {
+  const spacing = r => ({pad: r.roots[0].padding, spacers: r.roots[0].children.filter(c => c.type === 'spacer').map(c => c.value ?? 'flex')});
+  const stored = withFable(), muse = {...widgetRec('muse-self-report', null, 3), source: 'github'};
+  const m5 = await executeWidget({family: 'medium', settings: GH, remote: {schemaVersion: 1, ...stored}, stored});
+  assert.deepEqual(spacing(m5), {pad: [9, 15, 7, 15], spacers: [4, 6, 'flex']});
+  assert(!m5.allText.includes('使用率  緑 → 黄 → 赤') && m5.allText.some(t => /^自動同期 · 更新 /.test(t)), 'medium: footer moves to the header');
+  const m6 = await executeWidget({family: 'medium', settings: {...GH, showMuse: true}, remote: {schemaVersion: 1, ...stored}, stored: {...stored, muse}});
+  assert.deepEqual(spacing(m6), {pad: [8, 15, 6, 15], spacers: [2, 3, 3, 'flex']});
+  const l2 = await executeWidget({family: 'large', settings: GH, remote: {schemaVersion: 1, ...stored}, stored});
+  assert.deepEqual(spacing(l2), {pad: [19, 19, 17, 19], spacers: [22, 21, 'flex']});
+  assert(l2.allText.includes('使用率  緑 → 黄 → 赤'));
+  const l3 = await executeWidget({family: 'large', settings: {...GH, showMuse: true}, remote: {schemaVersion: 1, ...stored}, stored: {...stored, muse}});
+  assert.deepEqual(spacing(l3), {pad: [19, 19, 17, 19], spacers: [14, 14, 14, 'flex']});
 });

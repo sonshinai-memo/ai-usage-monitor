@@ -11,11 +11,11 @@ import {spawn, exec} from 'node:child_process';
 import {pathToFileURL} from 'node:url';
 import {captureClaude, statusText} from '../src/claude.mjs';
 import {readCodex} from '../src/codex.mjs';
-import {probeClaude} from '../src/claude-probe.mjs';
+import {probeClaude, windowsFromRateLimit, scopeIds, SCOPE_ID, FABLE_CALIBRATION_ARGS} from '../src/claude-probe.mjs';
 import {pushRecord, readRemote} from '../src/github.mjs';
 import {paths, readJSON, writeJSON, repoName, githubToken, codexExe, saveCodexPath, probeMinutes, saveProbeMinutes} from '../src/local.mjs';
 import {install, uninstall, isInstalled} from '../src/setup.mjs';
-import {ageMinutes, MAX_AGE_MS, SERVICES} from '../src/record.mjs';
+import {ageMinutes, carryFable, observation, MAX_AGE_MS, SERVICES} from '../src/record.mjs';
 
 const PUSH_DEBOUNCE_MS = 30 * 1000;
 
@@ -43,7 +43,7 @@ export async function statusline(raw, deps) {
   const c = captureClaude(input, state, now);
   if (c.isNew) {
     const spawnNow = !state.lastPushSpawn || now - state.lastPushSpawn >= PUSH_DEBOUNCE_MS;
-    writeJSON(d.p.claude, {key: c.key, record: c.record, lastPushSpawn: spawnNow ? now : state.lastPushSpawn});
+    writeJSON(d.p.claude, {key: c.key, record: carryFable(c.record, state.record), lastPushSpawn: spawnNow ? now : state.lastPushSpawn});
     if (spawnNow) try { d.spawnPush(d.p); } catch {}
   } else if (c.key !== state.key) writeJSON(d.p.claude, {...state, key: c.key});
   const chain = readJSON(d.p.chain);
@@ -72,16 +72,55 @@ export async function push(which = 'all', deps) {
 // setting fires on every third run.
 const PROBE_SLACK_MS = 60 * 1000;
 
+const DAY_MS = 24 * 60 * 60 * 1000;
+/**
+ * Which usage scope is Fable's (the id is opaque). Only when the Haiku probe lists scopes and none of them is the saved
+ * Fable id, the same tiny request is sent once to Fable: the scope it counts toward is Fable's, and the id is kept in
+ * config.json, so later Haiku probes read Fable from it. Retried at most once a day (once a week when Fable had none).
+ * `fableReason` in the record says why there is no value: no_scopes | no_limit | calibration_failed | not_found.
+ */
+async function fableCheck(d, record, info, cal, now) {
+  const ids = scopeIds(info);
+  if (!record) return record;
+  // No usageScopes at all (e.g. Claude Code before 2.1.347): keep any earlier Fable value, note why nothing is new.
+  if (ids === null) return {...record, fableReason: 'no_scopes'};
+  const at = Date.parse(record.updatedAt);
+  const rebuild = (w, reason) => ({...(observation('claude', w, at) || record), fableReason: reason});
+  if (!ids.length) return rebuild({...windowsFromRateLimit(info), fable: null}, 'no_limit');
+  if (cal?.scope && ids.includes(cal.scope)) return {...record, fableReason: record.fableWeekly == null ? 'not_found' : 'ok'};
+  if (cal && now - (cal.at || 0) < (cal.none ? 7 : 1) * DAY_MS) return rebuild({...windowsFromRateLimit(info), fable: null}, cal.none ? 'no_limit' : 'calibration_failed');
+  let calInfo = null;
+  try { await d.probeClaude({now: d.now, cwd: d.p.root, args: FABLE_CALIBRATION_ARGS, onInfo: i => { calInfo = i; }}); } catch {}
+  const id = calInfo?.usageScopes?.claimed?.usage_scope;
+  const config = readJSON(d.p.config, {});
+  if (typeof id === 'string' && SCOPE_ID.test(id)) {
+    writeJSON(d.p.config, {...config, fableCalibration: {scope: id, at: now}});
+    let w = windowsFromRateLimit(info, {fableScope: id});
+    if (!w.fable) w = {...w, fable: windowsFromRateLimit(calInfo, {fableScope: id}).fable};
+    return rebuild(w, w.fable ? 'ok' : 'not_found');
+  }
+  // Fable answered with usageScopes but counted toward no limit of its own. (No usageScopes at all proves nothing.)
+  const none = !!calInfo?.usageScopes && typeof calInfo.usageScopes === 'object';
+  writeJSON(d.p.config, {...config, fableCalibration: {scope: null, none, at: now}});
+  return rebuild({...windowsFromRateLimit(info), fable: null}, none ? 'no_limit' : 'calibration_failed');
+}
+
 /** Claude probe: only when enabled and nothing (status line or probe) observed within the interval. */
 async function maybeProbeClaude(d) {
   const minutes = probeMinutes(d.p);
   if (!minutes) return 'off';
   const now = d.now(), st = readJSON(d.p.claude, {});
-  const lastSeen = Math.max(Date.parse(st.record?.updatedAt || '') || 0, st.lastProbe || 0);
+  // The status line carries no Fable limit, so a Fable value it only carried over also makes the probe due.
+  const seen = Date.parse(st.record?.updatedAt || '') || 0, fableSeen = Date.parse(st.record?.fableUpdatedAt || '') || 0;
+  const lastSeen = Math.max(fableSeen ? Math.min(seen, fableSeen) : seen, st.lastProbe || 0);
   if (now - lastSeen < minutes * 60e3 - PROBE_SLACK_MS) return 'not_due';
   try {
-    const record = await d.probeClaude({now: d.now, cwd: d.p.root});
-    writeJSON(d.p.claude, {...readJSON(d.p.claude, {}), record, lastProbe: now, probeError: null});
+    let info = null;
+    const cal = readJSON(d.p.config, {})?.fableCalibration || null;
+    let record = await d.probeClaude({now: d.now, cwd: d.p.root, fableScope: cal?.scope || null, onInfo: i => { info = i; }});
+    record = await fableCheck(d, record, info, cal, now);
+    const current = readJSON(d.p.claude, {});
+    writeJSON(d.p.claude, {...current, record: carryFable(record, current.record), lastProbe: now, probeError: null});
     return 'ok';
   } catch (e) {
     const code = String(e.message).replace(/[^A-Z0-9_]/g, '') || 'FAILED';
@@ -104,13 +143,16 @@ export async function doctor(deps) {
   const now = d.now();
   const repo = repoName(d.p, d.env);
   const token = await d.token();
-  const describe = r => (!r ? 'none' : `${r.fiveHour ?? '--'}% / ${r.weekly ?? '--'}% observed ${ageMinutes(r, now)} min ago${now - Date.parse(r.updatedAt) >= MAX_AGE_MS ? ' (STALE: widget hides it)' : ''}`);
+  const why = r => (r?.fableReason ? ` (${r.fableReason})` : '');
+  const fable = r => (r?.fableUpdatedAt ? ` / Fable weekly ${r.fableWeekly ?? '--'}% observed ${Math.floor((now - Date.parse(r.fableUpdatedAt)) / 60000)} min ago${why(r)}` : r?.fableReason ? ` / Fable --${why(r)}` : '');
+  const describe = r => (!r ? 'none' : `${r.fiveHour ?? '--'}% / ${r.weekly ?? '--'}% observed ${ageMinutes(r, now)} min ago${now - Date.parse(r.updatedAt) >= MAX_AGE_MS ? ' (STALE: widget hides it)' : ''}${fable(r)}`);
   const report = {
     repo: repo || 'NOT SET (run setup --repo owner/ai-usage-monitor)',
     githubToken: token ? 'available' : 'MISSING',
     statusLineInstalled: isInstalled(),
     local: {claude: describe(readJSON(d.p.claude)?.record), codex: describe(readJSON(d.p.codex)?.record), codexError: readJSON(d.p.codex)?.error ?? null},
     codexBinary: codexExe(d.p, d.env),
+    fableCalibration: readJSON(d.p.config, {})?.fableCalibration ?? null,
     claudeProbe: {everyMinutes: probeMinutes(d.p), last: readJSON(d.p.claude)?.lastProbe ? new Date(readJSON(d.p.claude).lastProbe).toISOString() : null, error: readJSON(d.p.claude)?.probeError ?? null},
     lastSync: readJSON(d.p.log, {}),
   };

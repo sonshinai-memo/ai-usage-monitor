@@ -34,21 +34,40 @@ export function observation(service, windows, observedAtMs) {
   const n = (r.fiveHour !== null) + (r.weekly !== null);
   if (n === 0) return null;
   r.status = n === 2 ? 'ok' : 'partial';
+  // Claude only: Fable's own weekly limit. Absent when the reading says nothing about it; null values when it says
+  // there is no single such limit. fableUpdatedAt lets a value carried over from an earlier reading age on its own.
+  if (windows && 'fable' in windows) {
+    const value = pct(windows.fable?.percent), reset = isoFromUnixSeconds(windows.fable?.resetsAt);
+    const ok = value !== null && reset && Date.parse(reset) > observedAtMs;
+    Object.assign(r, {fableWeekly: ok ? value : null, resetFable: ok ? reset : null, fableUpdatedAt: ok ? at : null});
+  }
   return r;
+}
+
+const FABLE_KEYS = ['fableWeekly', 'resetFable', 'fableUpdatedAt', 'fableReason'];
+/**
+ * A reading that says nothing about Fable (the status line; a probe without usageScopes) keeps the last Fable value
+ * with its own observation time, so the widget still ages it out after 2 hours.
+ */
+export function carryFable(record, previous) {
+  if (!record || 'fableWeekly' in record || !previous?.fableUpdatedAt) return record;
+  const carried = {...record, ...Object.fromEntries(FABLE_KEYS.map(k => [k, previous[k] ?? null]))};
+  return record.fableReason ? {...carried, fableReason: record.fableReason} : carried; // the newer reason wins
 }
 
 /** True when the widget would accept this record without throwing. */
 export function isValidRecord(r) {
   if (!r || typeof r !== 'object' || Array.isArray(r)) return false;
   for (const k of ['fiveHour', 'weekly']) if (r[k] != null && pct(r[k]) === null) return false;
-  for (const k of ['reset5h', 'resetWeek', 'updatedAt', 'attemptedAt']) if (r[k] != null && !(typeof r[k] === 'string' && ISO.test(r[k]) && Number.isFinite(Date.parse(r[k])))) return false;
+  if (r.fableWeekly != null && pct(r.fableWeekly) === null) return false;
+  for (const k of ['reset5h', 'resetWeek', 'updatedAt', 'attemptedAt', 'resetFable', 'fableUpdatedAt']) if (r[k] != null && !(typeof r[k] === 'string' && ISO.test(r[k]) && Number.isFinite(Date.parse(r[k])))) return false;
   return r.status == null || STATUSES.includes(r.status);
 }
 
 const observedMs = r => (isValidRecord(r) && r.updatedAt && ['ok', 'partial'].includes(r.status) ? Date.parse(r.updatedAt) : 0);
 
 export const REFRESH_MS = 60 * 60 * 1000;
-const sameValues = (a, b) => ['fiveHour', 'weekly', 'reset5h', 'resetWeek', 'status', 'source'].every(k => a?.[k] === b?.[k]);
+const sameValues = (a, b) => ['fiveHour', 'weekly', 'reset5h', 'resetWeek', 'status', 'source', 'fableWeekly', 'resetFable'].every(k => (a?.[k] ?? null) === (b?.[k] ?? null));
 
 /**
  * Put `record` for `service` into the remote payload.

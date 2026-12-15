@@ -1,4 +1,4 @@
-// AI USAGE MONITOR widget v0.9.0 — approved v0.7.1 drawing + reset times next to each service name (medium/large); usage alerts and pace (edit this file directly)
+// AI USAGE MONITOR widget v0.9.1 — approved v0.7.1 drawing + reset times next to each service name (medium/large); usage alerts and pace; Fable weekly limit in Claude Code (edit this file directly)
 // Shared by collectors and the generated single-file Scriptable widget.
 const MAX_AGE_MS = 2 * 60 * 60 * 1000;
 const CLOCK_SKEW_MS = 5 * 60 * 1000;
@@ -36,6 +36,10 @@ function sanitizeRecord(input) {
   }
   if(input.status != null && !RECORD_STATUSES.includes(input.status))throw Error('INVALID_STATUS');
   r.status = RECORD_STATUSES.includes(input.status) ? input.status : (r.fiveHour !== null && r.weekly !== null ? 'ok' : r.fiveHour !== null || r.weekly !== null ? 'partial' : 'unavailable');
+  // v0.9.1: Claude Code's Fable weekly limit (optional; a bad value only drops Fable, never the record).
+  if ('fableWeekly' in input || 'fableUpdatedAt' in input) {
+    r.fableWeekly = percent(input.fableWeekly); r.resetFable = isoDate(input.resetFable); r.fableUpdatedAt = isoDate(input.fableUpdatedAt);
+  }
   return r;
 }
 function windowState(record, key, now = Date.now()) {
@@ -148,7 +152,7 @@ function saveJson(file,value){
 }
 function isoNow(){return new Date().toISOString();}
 const oldSettings = loadJson(SETTINGS_PATH,{});
-let settings = {url:typeof oldSettings.url==='string'?oldSettings.url:'',githubRepo:typeof oldSettings.githubRepo==='string'?oldSettings.githubRepo:'',lastAttempt:isoDate(oldSettings.lastAttempt),lastSuccess:isoDate(oldSettings.lastSuccess),lastError:oldSettings.lastError?'PREVIOUS_SYNC_FAILED':'',showMuse:oldSettings.showMuse===true};
+let settings = {url:typeof oldSettings.url==='string'?oldSettings.url:'',githubRepo:typeof oldSettings.githubRepo==='string'?oldSettings.githubRepo:'',lastAttempt:isoDate(oldSettings.lastAttempt),lastSuccess:isoDate(oldSettings.lastSuccess),lastError:oldSettings.lastError?'PREVIOUS_SYNC_FAILED':'',showMuse:oldSettings.showMuse===true,showFable:oldSettings.showFable!==false};
 let stored = {schemaVersion:1};
 const diskData = loadJson(DATA_PATH,{});
 for(const key of ['codex','claude','muse']){try{stored[key]=sanitizeRecord(diskData[key]);}catch{stored[key]=emptyRecord();}}
@@ -243,7 +247,7 @@ async function fetchActiveSource(){
 }
 
 // ---- v0.8.3: self-update from the user's own private repository (main) ----
-const WIDGET_VERSION = '0.9.0';
+const WIDGET_VERSION = '0.9.1';
 const UPDATE_STATE_PATH = FM.joinPath(ROOT,'update-state.json');
 const UPDATE_CHECK_HOURS = 6;
 function versionNumber(v){return String(v).split('.').slice(0,3).map(n=>parseInt(n,10)||0).reduce((a,n)=>a*1000+n,0);}
@@ -334,6 +338,11 @@ async function usageAlerts(){
   }catch(e){}
 }
 
+/** v0.9.1: Fable weekly limit of a Claude Code record, judged like any other window (2h age, reset, status). */
+function fableValue(rec){
+  if(!rec?.fableUpdatedAt)return null;
+  return windowState({...rec,weekly:rec.fableWeekly,resetWeek:rec.resetFable,updatedAt:rec.fableUpdatedAt},'weekly').value;
+}
 const isWidget = config.runsInWidget===true;
 if (isWidget) {
   // This request is optional and reads only sanitized percentages. NO credentials.
@@ -346,6 +355,14 @@ if (isWidget) {
   const screen=Device.screenSize().width;
   const barW=small?58:Math.min(191,Math.max(123,Math.floor(screen*0.43)));
   const labelW=small?20:39, valueW=small?30:40, padX=small?11:(large?19:15);
+  // v0.9.1: Claude Code gets a third row for Fable's own weekly limit (medium/large; '--' until the PC reports a value).
+  // Off in the menu (表示するAIを選ぶ), the widget draws exactly as v0.9.0. With the row, the content is taller, so
+  // spacing is tightened (sizes checked with a 364pt-wide mock: medium 170pt, large 382pt; Japanese lines ~1.7x the font).
+  const withFable=!small&&settings.showFable, withMuse=!small&&settings.showMuse;
+  const rows=4+(withFable?1:0)+(withMuse?1:0);
+  const LAY=!withFable?null:large?(withMuse?{padT:19,padB:17,head:14,gap:14,sec:6,name:16,lab:10,val:11,reset:10}:null)
+    :rows>=6?{padT:8,padB:6,head:2,gap:3,sec:1,name:11,lab:8.5,val:10,reset:8}:{padT:9,padB:7,head:4,gap:6,sec:2,name:12,lab:10,val:11,reset:8.5};
+  const compactMedium=!!LAY&&!large;
   function label(host,str,size,color=WHITE,weight='regular') {
     const t=host.addText(String(str)); t.textColor=color;
     t.font=weight==='bold'?Font.boldSystemFont(size):weight==='semibold'?Font.semiboldSystemFont(size):Font.systemFont(size);
@@ -367,30 +384,34 @@ if (isWidget) {
   function measure(parent,text,v){
     const row=parent.addStack(); row.layoutHorizontally(); row.centerAlignContent(); row.spacing=small?3:7;
     const lhs=row.addStack(); lhs.size=new Size(labelW,0);
-    label(lhs,text,small?8:10,MUTED,'semibold');
+    label(lhs,text,LAY?LAY.lab:(small?8:10),MUTED,'semibold');
     const pic=row.addImage(gauge(v)); pic.imageSize=new Size(barW,small?6:8);
     const rhs=row.addStack(); rhs.size=new Size(valueW,0);
-    const n=percent(v); const t=label(rhs,n===null?'--':Math.round(n)+'%',small?9:11,WHITE,'bold'); t.rightAlignText();
+    const n=percent(v); const t=label(rhs,n===null?'--':Math.round(n)+'%',LAY?LAY.val:(small?9:11),WHITE,'bold'); t.rightAlignText();
   }
   function displayValue(rec,key){ return settings.lastError==='AUTH_REQUIRED'?null:windowState(rec,key).value; }
   function service(parent,key,name){
     const rec=Object.assign({},DEFAULTS[key],stored[key]||{});
-    const section=parent.addStack(); section.layoutVertically(); section.spacing=small?4:(large?9:5);
+    const fableRow=key==='claude'&&withFable, fv=fableRow&&settings.lastError!=='AUTH_REQUIRED'?fableValue(rec):null;
+    const section=parent.addStack(); section.layoutVertically(); section.spacing=LAY?LAY.sec:(small?4:(large?9:5));
     // v0.8.2: reset clock time next to the service name (medium/large only; small unchanged).
     const hd=section.addStack(); hd.layoutHorizontally(); hd.centerAlignContent();
-    label(hd,name,small?10:(large?16:12),WHITE,'semibold');
+    label(hd,name,LAY?LAY.name:(small?10:(large?16:12)),WHITE,'semibold');
     if(!small){
       const at=(v,withDate)=>{const iso=isoDate(v);const t=Date.parse(iso||'');if(!iso||t<=Date.now())return null;const d=new Date(t);
         const hm=d.getHours()+':'+String(d.getMinutes()).padStart(2,'0');
         return withDate?(d.getMonth()+1)+'/'+d.getDate()+' '+hm:hm;}; // 5h: time only; weekly: date and time
       const r5=windowState(rec,'fiveHour').value!==null?at(rec.reset5h,false):null;
       const rw=windowState(rec,'weekly').value!==null?at(rec.resetWeek,true):null;
-      const txt='リセット '+[r5&&('5h '+r5),rw&&('週 '+rw)].filter(Boolean).join(' · ');
+      // Fable usually resets with the weekly limit; its time is added only when it differs.
+      const rf=fv!==null?at(rec.resetFable,true):null;
+      const txt='リセット '+[r5&&('5h '+r5),rw&&('週 '+rw),rf&&rf!==rw&&('Fable '+rf)].filter(Boolean).join(' · ');
       // medium: same row as the name; large: its own line under the name (the large name font is too wide to share a row).
-      if(r5||rw){if(large)label(section,txt,10,MUTED);else{hd.addSpacer();label(hd,txt,8.5,MUTED);}}
+      if(r5||rw||rf){if(large)label(section,txt,10,MUTED);else{hd.addSpacer();label(hd,txt,LAY?LAY.reset:8.5,MUTED);}}
     }
     measure(section,small?'5h':'5時間',displayValue(rec,'fiveHour','reset5h'));
     measure(section,small?'週':'週間',displayValue(rec,'weekly','resetWeek'));
+    if(fableRow)measure(section,'Fable',fv);
   }
   function latestDate(){
     const dates=['codex','claude'].map(k=>isoDate(stored[k]?.updatedAt)).filter(Boolean).map(x=>new Date(x));
@@ -407,22 +428,23 @@ if (isWidget) {
     return states.every(s=>s.value!==null)?'自動同期':'一部未取得';
   }
   const widget=new ListWidget(); widget.backgroundColor=BG;
-  widget.setPadding(small?12:(large?19:18),padX,small?9:(large?17:16),padX); widget.spacing=0;
+  widget.setPadding(LAY?LAY.padT:(small?12:(large?19:18)),padX,LAY?LAY.padB:(small?9:(large?17:16)),padX); widget.spacing=0;
   const header=widget.addStack(); header.layoutHorizontally(); header.centerAlignContent(); header.spacing=small?5:7;
   try { const sf=SFSymbol.named('waveform.path.ecg'); if(sf){sf.applyFont(Font.semiboldSystemFont(small?10:13));const ico=header.addImage(sf.image);ico.imageSize=new Size(small?11:14,small?11:14);ico.tintColor=WHITE;}} catch(e){}
   label(header,small?'AI USAGE':'AI USAGE MONITOR',small?9.5:(large?14:11.5),WHITE,'bold'); header.addSpacer();
-  if(!small)label(header,status(),large?10:8,MUTED);
-  widget.addSpacer(small?9:(large?22:5)); service(widget,'codex','Codex');
-  widget.addSpacer(small?9:(large?21:11)); service(widget,'claude','Claude Code');
-  if(settings.showMuse&&!small){widget.addSpacer(large?21:11);const rec=Object.assign({},DEFAULTS.muse,stored.muse||{});
-    const sec=widget.addStack();sec.layoutVertically();sec.spacing=large?9:5;
-    const hd=sec.addStack();hd.layoutHorizontally();hd.centerAlignContent();label(hd,'Muse',large?16:12,WHITE,'semibold');
+  // Medium with the Fable row: no room for the footer, so the update time moves next to the status text.
+  if(!small)label(header,compactMedium?status()+' · 更新 '+latestDate():status(),large?10:8,MUTED);
+  widget.addSpacer(LAY?LAY.head:(small?9:(large?22:5))); service(widget,'codex','Codex');
+  widget.addSpacer(LAY?LAY.gap:(small?9:(large?21:11))); service(widget,'claude','Claude Code');
+  if(settings.showMuse&&!small){widget.addSpacer(LAY?LAY.gap:(large?21:11));const rec=Object.assign({},DEFAULTS.muse,stored.muse||{});
+    const sec=widget.addStack();sec.layoutVertically();sec.spacing=LAY?LAY.sec:(large?9:5);
+    const hd=sec.addStack();hd.layoutHorizontally();hd.centerAlignContent();label(hd,'Muse',LAY?LAY.name:(large?16:12),WHITE,'semibold');
     const rw=windowState(rec,'weekly').value!==null?isoDate(rec.resetWeek):null;
     if(rw){const d=new Date(Date.parse(rw));const txt='リセット 週 '+(d.getMonth()+1)+'/'+d.getDate()+' '+d.getHours()+':'+String(d.getMinutes()).padStart(2,'0');
-      if(large)label(sec,txt,10,MUTED);else{hd.addSpacer();label(hd,txt,8.5,MUTED);}}
+      if(large)label(sec,txt,10,MUTED);else{hd.addSpacer();label(hd,txt,LAY?LAY.reset:8.5,MUTED);}}
     measure(sec,'週間',displayValue(rec,'weekly')); }
   widget.addSpacer();
-  if(!small){const footer=widget.addStack();footer.layoutHorizontally();footer.centerAlignContent();label(footer,'使用率  緑 → 黄 → 赤',large?10:8,MUTED);footer.addSpacer();label(footer,'更新 '+latestDate(),large?10:8,MUTED);}
+  if(!small&&!compactMedium){const footer=widget.addStack();footer.layoutHorizontally();footer.centerAlignContent();label(footer,'使用率  緑 → 黄 → 赤',large?10:8,MUTED);footer.addSpacer();label(footer,'更新 '+latestDate(),large?10:8,MUTED);}
   widget.url='scriptable:///run?scriptName='+encodeURIComponent(Script.name());
   widget.refreshAfterDate=new Date(Date.now()+15*60*1000);
   Script.setWidget(widget);
@@ -483,9 +505,27 @@ if (isWidget) {
       const state = age===null ? '未取得' : (age>120 ? '更新停止' : (r.source==='manual'?'手入力':'最終観測 '+age+'分前'));
       lines.push((key==='codex'?'Codex':'Claude Code')+': '+(r.fiveHour??'--')+'% / '+(r.weekly??'--')+'% ('+state+')');
     }
+    {const c=stored.claude||{};lines.push('Claude Code Fable枠: '+(settings.showFable?'表示':'非表示')+' / '+(c.fableUpdatedAt?'週間 '+(c.fableWeekly??'--')+'% / 最終観測 '+c.fableUpdatedAt+' / リセット '+(c.resetFable||'なし')+(fableValue(c)===null?'（古いため「--」）':''):'未取得（PCの利用率チェックがオフ、収集役か Claude Code が古い、またはプランにFable専用枠がない）'));}
     {const h=recordHistory();for(const key of ['codex','claude']){const p=paceEstimate(key,h);lines.push(SERVICE_NAME[key]+' 5時間枠のペース: '+(p?p.text:'判定不可（同じ枠の観測が20分以上の間隔で2点以上必要）'));}}
     for(const key of ['codex','claude']){const r=stored[key]||{};lines.push(key+' 出所: '+(r.source||'不明')+' / 状態: '+(r.status||'不明')+' / 最終観測: '+(r.updatedAt||'なし')+' / 5hリセット: '+(r.reset5h||'なし')+' / 週間リセット: '+(r.resetWeek||'なし'));}
     a.message=lines.join('\n');a.addAction('OK');await a.presentAlert();
+  }
+  // v0.9.1: optional rows in one place (Muse is the same setting as the "Muse表示" item).
+  async function chooseDisplay(){
+    const sel={showMuse:settings.showMuse,showFable:settings.showFable};
+    for(;;){
+      const a=new Alert();a.title='表示するAI';a.message='タップで表示／非表示を切り替えて「保存」。すべてのウィジェットに反映されます。\nFable枠はClaude Code欄の3行目です（中・大サイズ）。値が取れないときは「--」になります。';
+      a.addAction((sel.showMuse?'✅ ':'⬜️ ')+'Muse');
+      a.addAction((sel.showFable?'✅ ':'⬜️ ')+'Claude Code の Fable 枠');
+      a.addAction('保存');a.addCancelAction('キャンセル');
+      const i=await a.presentSheet();
+      if(i<0)return;
+      if(i===0){sel.showMuse=!sel.showMuse;continue;}
+      if(i===1){sel.showFable=!sel.showFable;continue;}
+      Object.assign(settings,sel);saveJson(SETTINGS_PATH,settings);
+      await say('保存しました','Muse: '+(sel.showMuse?'表示':'非表示')+'\nClaude Code の Fable 枠: '+(sel.showFable?'表示':'非表示')+'\n次のウィジェット更新から反映されます。');
+      return;
+    }
   }
   async function showHelp(){
     await say('使い方', '①ホーム画面のウィジェットにはこのAI-Usage-v07を選択。\n②このスクリプトを通常起動すると操作メニューが開きます。\n③「クリップボードから読み込み」でJSONを取り込めます。\n④「HTTPS同期URL」を設定した場合だけ、ウィジェットが自動でJSONを取り込みます。\n※AIアカウントの認証情報はiPhoneのウィジェットへ入れません。GitHubは読み取り専用トークンを使用します。');
@@ -501,6 +541,7 @@ if (isWidget) {
   menu.addAction('通知のテスト');
   menu.addAction('更新を確認');
   menu.addAction('Muse表示: '+(settings.showMuse?'オン':'オフ')+'（タップで切替）');
+  menu.addAction('表示するAIを選ぶ');
   menu.addCancelAction('終了');
   const pick=await menu.presentSheet();
   if(pick===0){const r=await fetchActiveSource();await usageAlerts();await say(r.ok?'同期完了':'同期できません',r.message);}
@@ -515,6 +556,7 @@ if (isWidget) {
     const msg={updated:'v'+r.version+' に更新しました。次に開いたときから新しい版で動きます。',latest:'最新版（v'+WIDGET_VERSION+'）です。',no_source:'GitHub連携が未設定です。',invalid:'GitHub上のファイルがウィジェットではないため更新しませんでした。',error:'更新を確認できませんでした（通信または構文エラー）。今の版のまま動きます。'}[r.status]||('更新を確認できませんでした（'+r.status+'）。');
     await say('更新の確認',msg);
   }
+  else if(pick===10)await chooseDisplay();
   else if(pick===9){settings.showMuse=!settings.showMuse;saveJson(SETTINGS_PATH,settings);await say('Muse表示',settings.showMuse?'オンにしました。data/muse-usage.json を読み取ります（無い/2時間以上古い場合は -- 表示）。':'オフにしました。');}
   else if(pick===7){
     // iOS lists Scriptable under Settings > Notifications only after it has asked once; a widget cannot ask.

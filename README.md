@@ -1,6 +1,6 @@
 # AI USAGE MONITOR
 
-Claude Code と Codex の利用率（5時間枠・週間枠）を、iPhone のホーム画面ウィジェットに表示するツールです。Muse の週間枠も任意機能で表示できます。
+Claude Code と Codex の利用率（5時間枠・週間枠）を、iPhone のホーム画面ウィジェットに表示するツールです。Claude Code は Fable枠も表示できます。Muse の週間枠も任意機能で表示できます。
 
 - **PC（Windows）側の収集役**が、あなた自身のログインで利用率を集め、あなた自身の Private GitHub リポジトリに保存します。
 - **iPhone（Scriptable）側のウィジェット**が、それを読んで表示します。
@@ -15,6 +15,7 @@ Claude Code と Codex の利用率（5時間枠・週間枠）を、iPhone の�
 - 2時間以上古い値は「--」で隠す（古い値を最新に見せない）
 - ウィジェット自身の自動更新（あなたのリポジトリの main から）
 - Muse の週間枠表示（任意・表示オンオフ可）
+- Claude Code の Fable枠表示（5時間・週間・Fable の3段表示、表示オンオフ可）
 
 ## 必要なもの
 
@@ -59,6 +60,18 @@ Muse 分は公式 API 連携ではなく、**あなた自身の Muse が自己�
 3. ウィジェットのメニューで「Muse表示」をオンにする。
 
 ファイルが無い、または2時間以上古い場合は「--」表示になり、Claude Code・Codex の表示は止まりません。
+
+## Fable枠表示について
+
+Claude Code 欄は「5時間・週間・Fable」の3段で表示します（中・大サイズ。小サイズは2段のまま）。
+
+> Fable枠の値は、Claude Codeの公式な説明書きにない内部の項目から読んでいます。そのため、Claude Codeの更新で取れなくなる可能性があります。取れない場合はFable行だけ「--」表示になり、5時間枠・週間枠など他の表示は止まりません。Fable行が不要な場合は、メニュー「表示するAIを選ぶ」の「Claude Code の Fable 枠」でオフにできます。
+
+- **取得の条件**：上の「Claude の確認リクエスト」を有効にしていること（`node bin\monitor.mjs claude-probe 30`）と、Claude Code が 2.1.347 以降であること（`claude --version` で確認、`claude update` で更新）。ターミナル版の status line だけでは Fable の値は取れません。
+- **しくみ**：確認リクエストの `rate_limit_event` にある `usageScopes`（モデル専用の利用枠の一覧）から読みます。枠には名前が無く ID だけなので、どれが Fable の枠か分からないときだけ、同じ「ok」の確認を **Fable に1回だけ** 送り、その確認が数えられた枠の ID を PC に保存します（`.local-state/config.json`）。以後は普段の確認1回で読みます。Fable への確認は、失敗したときは1日に1回まで、Fable 専用の枠が無いと分かったときは1週間に1回までです。
+- **「--」になるとき**：値が2時間以上古い、リセット時刻を過ぎた、確認リクエストがオフ、Claude Code が古い、プランに Fable 専用の枠が無い、Claude Code の更新で項目が変わった、のいずれか。理由は `node bin\monitor.mjs doctor` の Claude の行に表示されます（例：`Fable -- (no_scopes)`）。
+- **表示のオンオフ**：ウィジェットのメニュー「表示するAIを選ぶ」→「Claude Code の Fable 枠」。オフにすると、Fable 対応前と同じ表示に戻ります。
+- Fable の値は、通知・上限の予測・ヘッダーの状態表示には使いません。
 
 ## できないこと
 

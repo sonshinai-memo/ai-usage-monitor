@@ -13,6 +13,10 @@ import {observation} from './record.mjs';
 export const PROBE_ARGS = ['-p', 'ok', '--model', 'haiku', '--tools', 'Read', '--strict-mcp-config',
   '--no-session-persistence', '--output-format', 'stream-json', '--verbose'];
 
+// One-time check that finds which usage scope is Fable's: the same tiny request, sent to Fable instead of Haiku.
+// Its rate_limit_event names the scope the request counted toward (`usageScopes.claimed.usage_scope`).
+export const FABLE_CALIBRATION_ARGS = PROBE_ARGS.map(a => (a === 'haiku' ? 'fable' : a));
+
 // Same conversion the CLI uses for the status line's used_percentage.
 export const toPercent = u => (typeof u === 'number' && Number.isFinite(u) && u >= 0 ? Math.min(Math.round(u * 1000) / 10, 100) : null);
 
@@ -21,7 +25,7 @@ export const toPercent = u => (typeof u === 'number' && Number.isFinite(u) && u 
  * output but not in the SDK reference), and falls back to the documented single
  * `utilization` + `resetsAt` of `rateLimitType`.
  */
-export function windowsFromRateLimit(info) {
+export function windowsFromRateLimit(info, {fableScope = null} = {}) {
   const out = {};
   const u = info?.unifiedWindows;
   if (u && typeof u === 'object') {
@@ -30,10 +34,42 @@ export function windowsFromRateLimit(info) {
   }
   const key = info?.rateLimitType === 'five_hour' ? 'fiveHour' : info?.rateLimitType === 'seven_day' ? 'weekly' : null;
   if (key && !out[key] && typeof info.utilization === 'number') out[key] = {percent: toPercent(info.utilization), resetsAt: info.resetsAt};
+  const fable = fableFromScopes(info?.usageScopes, fableScope);
+  if (fable !== undefined) out.fable = fable;
   return out;
 }
 
-export async function probeClaude({exe = process.env.CLAUDE_BINARY || 'claude', args = PROBE_ARGS, cwd, timeoutMs = 90000, now = () => Date.now(), env = process.env, platform = process.platform} = {}) {
+const isObj = v => !!v && typeof v === 'object' && !Array.isArray(v);
+export const SCOPE_ID = /^[A-Za-z0-9_-]{1,64}$/;
+
+/**
+ * Fable's own weekly limit from `usageScopes` (CLI 2.1.347; not in the SDK reference). It holds the limits that some
+ * models have to themselves, keyed by an opaque id: `claimed` is the one the request counted toward, `others` the rest.
+ * The probe runs on Haiku, so Fable's limit is in `others`. Measured 2026-12-15: a Fable request claimed the same id
+ * that a Haiku request lists in `others`.
+ * fableScope: the id found by the one-time Fable check (see FABLE_CALIBRATION_ARGS). Without it, the id is taken as
+ * Fable's only while it is the one limit in `others`: with two or more nothing is shown (never a guess).
+ * Returns undefined when the event has no usageScopes (nothing known), null when no Fable limit can be read.
+ */
+export function fableFromScopes(scopes, fableScope = null) {
+  if (!isObj(scopes)) return undefined;
+  const others = isObj(scopes.others) ? scopes.others : {}, claimed = isObj(scopes.claimed) ? scopes.claimed : null;
+  const pick = x => { const percent = isObj(x) ? toPercent(x.utilization) : null; return percent === null ? null : {percent, resetsAt: x.resets_at}; };
+  if (fableScope) return claimed?.usage_scope === fableScope ? pick(claimed) : Object.hasOwn(others, fableScope) ? pick(others[fableScope]) : null;
+  const list = Object.values(others);
+  return list.length === 1 ? pick(list[0]) : null;
+}
+
+/** Every scope id the event lists (claimed and others); null when it has no usageScopes. */
+export function scopeIds(info) {
+  const scopes = info?.usageScopes;
+  if (!isObj(scopes)) return null;
+  const ids = Object.keys(isObj(scopes.others) ? scopes.others : {});
+  if (isObj(scopes.claimed) && typeof scopes.claimed.usage_scope === 'string') ids.push(scopes.claimed.usage_scope);
+  return ids.filter(id => SCOPE_ID.test(id));
+}
+
+export async function probeClaude({exe = process.env.CLAUDE_BINARY || 'claude', args = PROBE_ARGS, cwd, timeoutMs = 90000, now = () => Date.now(), env = process.env, platform = process.platform, fableScope = null, onInfo = null} = {}) {
   const spec = launchSpec(exe, args, {platform, env});
   const proc = spawn(spec.file, spec.args, {cwd, stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, env, shell: spec.shell});
   let latest = null, observedAt = null, failed = null;
@@ -49,7 +85,8 @@ export async function probeClaude({exe = process.env.CLAUDE_BINARY || 'claude', 
   await done;
   clearTimeout(timer);
   if (!latest) throw Error(failed || 'CLAUDE_NO_RATE_LIMIT_EVENT');
-  const record = observation('claude', windowsFromRateLimit(latest), observedAt);
+  if (onInfo) onInfo(latest, observedAt);
+  const record = observation('claude', windowsFromRateLimit(latest, {fableScope}), observedAt);
   if (!record) throw Error('CLAUDE_WINDOWS_UNAVAILABLE');
   return record;
 }
